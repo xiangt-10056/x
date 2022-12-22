@@ -52,6 +52,9 @@
 #include <pcl/point_types.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
+#include <pcl/search/kdtree.h>
+#include <pcl/segmentation/extract_clusters.h>
+#include <pcl/segmentation/sac_segmentation.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <tf/transform_datatypes.h>
 #include <tf/transform_broadcaster.h>
@@ -94,6 +97,68 @@ bool   point_selected_surf[100000] = {0};
 bool   lidar_pushed, flg_first_scan = true, flg_exit = false, flg_EKF_inited;
 bool   scan_pub_en = false, dense_pub_en = false, scan_body_pub_en = false;
 
+// Global cleaned cloud
+PointCloudXYZI::Ptr laserCloudCleaned;
+ros::Publisher pubCleanedCloud;
+vector<double> fused_scores;
+
+// Specular-aware parameters
+bool   specular_enable = true, specular_quarantine_enable = true;
+double specular_residual_scale = 1.0;
+double specular_nn_spread_scale = 1.0;
+double specular_scan_score_weight = 0.3;
+double specular_residual_weight = 0.4;
+double specular_nn_spread_weight = 0.3;
+double specular_min_measurement_weight = 0.2;
+double specular_quarantine_threshold = 0.45;
+
+// Specular clustering and plane parameters
+double specular_cluster_tolerance = 0.5;
+int    specular_min_cluster_size = 10;
+int    specular_max_cluster_size = 10000;
+int    specular_min_plane_points = 20;
+double specular_plane_distance_threshold = 0.02;
+double specular_plane_score_threshold = 0.35;
+double min_plane_width = 0.5;
+double min_plane_height = 0.5;
+double min_plane_area = 1.0;
+int plane_stable_threshold = 5;
+
+// Specular plane structure
+struct SpecularPlane {
+    Eigen::Vector4f coefficients;   // ax + by + cz + d = 0
+    Eigen::Vector4f centroid;
+    Eigen::Vector4f bbox_min;
+    Eigen::Vector4f bbox_max;
+    float avg_score;
+    int point_count;
+
+    // 平面局部坐标系
+    Eigen::Vector3f u_dir;
+    Eigen::Vector3f v_dir;
+    float u_min, u_max;
+    float v_min, v_max;
+
+    // 稳定计数
+    int stable_count = 1;
+};
+
+// Specular history and clustering
+PointCloudXYZI::Ptr specular_frame;  // Current frame specular points
+deque<PointCloudXYZI::Ptr> specular_history;  // History queue
+PointCloudXYZI::Ptr specular_history_cloud(new PointCloudXYZI());  // Fused history cloud
+vector<SpecularPlane> specular_planes;  // Detected specular planes
+vector<SpecularPlane> confirmed_specular_planes;  // Confirmed stable planes
+int specular_confirm_min_stable = 3;
+float specular_surface_eps = 0.05f;
+int specular_rebuild_interval = 20;
+int specular_rebuild_counter = 0;
+float specular_min_plane_width = 0.3f;
+float specular_min_plane_height = 0.3f;
+float specular_match_angle_deg = 10.0f;
+float specular_match_dist = 0.3f;
+int specular_history_length = 10;  // Max history frames
+
 vector<vector<int>>  pointSearchInd_surf; 
 vector<BoxPointType> cub_needrm;
 vector<PointVector>  Nearest_Points; 
@@ -104,6 +169,7 @@ deque<PointCloudXYZI::Ptr>        lidar_buffer;
 deque<sensor_msgs::Imu::ConstPtr> imu_buffer;
 
 PointCloudXYZI::Ptr featsFromMap(new PointCloudXYZI());
+PointCloudXYZI::Ptr featsFromCleanedMap(new PointCloudXYZI());
 PointCloudXYZI::Ptr feats_undistort(new PointCloudXYZI());
 PointCloudXYZI::Ptr feats_down_body(new PointCloudXYZI());
 PointCloudXYZI::Ptr feats_down_world(new PointCloudXYZI());
@@ -145,6 +211,82 @@ void SigHandle(int sig)
     sig_buffer.notify_all();
 }
 
+static inline void build_plane_basis(
+    const Eigen::Vector3f &normal,
+    Eigen::Vector3f &u_dir,
+    Eigen::Vector3f &v_dir)
+{
+    Eigen::Vector3f ref = (fabs(normal.z()) < 0.9f) ? Eigen::Vector3f(0,0,1) : Eigen::Vector3f(1,0,0);
+    u_dir = normal.cross(ref).normalized();
+    v_dir = normal.cross(u_dir).normalized();
+}
+
+bool is_point_occluded_by_mirror(
+    const PointType &pt_world,
+    const Eigen::Vector3d &lidar_origin,
+    const vector<SpecularPlane> &planes)
+{
+    Eigen::Vector3f o(lidar_origin.x(), lidar_origin.y(), lidar_origin.z());
+    Eigen::Vector3f p(pt_world.x, pt_world.y, pt_world.z);
+    Eigen::Vector3f ray = p - o;
+    float ray_len = ray.norm();
+    if (ray_len < 1e-6f) return false;
+
+    for (const auto &plane : planes)
+    {
+        Eigen::Vector3f n(plane.coefficients.x(), plane.coefficients.y(), plane.coefficients.z());
+        float d = plane.coefficients.w();
+
+        float denom = n.dot(ray);
+        if (fabs(denom) < 1e-6f) continue;
+
+        float t = -(n.dot(o) + d) / denom;
+        if (t <= 0.0f || t >= 1.0f) continue;  // 必须在激光原点和点之间
+
+        Eigen::Vector3f hit_pt = o + t * ray;
+
+        Eigen::Vector3f c = plane.centroid.head<3>();
+        Eigen::Vector3f rel = hit_pt - c;
+        float u = rel.dot(plane.u_dir);
+        float v = rel.dot(plane.v_dir);
+
+        if (u >= plane.u_min && u <= plane.u_max &&
+            v >= plane.v_min && v <= plane.v_max)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_point_on_mirror_surface(
+    const PointType &pt_world,
+    const vector<SpecularPlane> &planes)
+{
+    Eigen::Vector3f p(pt_world.x, pt_world.y, pt_world.z);
+
+    for (const auto &plane : planes)
+    {
+        Eigen::Vector3f n(plane.coefficients.x(), plane.coefficients.y(), plane.coefficients.z());
+        float d = plane.coefficients.w();
+        float dist = fabs(n.dot(p) + d) / (n.norm() + 1e-6f);
+
+        if (dist > specular_surface_eps) continue;
+
+        Eigen::Vector3f c = plane.centroid.head<3>();
+        Eigen::Vector3f rel = p - c;
+        float u = rel.dot(plane.u_dir);
+        float v = rel.dot(plane.v_dir);
+
+        if (u >= plane.u_min && u <= plane.u_max &&
+            v >= plane.v_min && v <= plane.v_max)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline void dump_lio_state_to_log(FILE *fp)  
 {
     V3D rot_ang(Log(state_point.rot.toRotationMatrix()));
@@ -170,6 +312,9 @@ void pointBodyToWorld_ikfom(PointType const * const pi, PointType * const po, st
     po->y = p_global(1);
     po->z = p_global(2);
     po->intensity = pi->intensity;
+    po->normal_x = pi->normal_x;
+    po->normal_y = pi->normal_y;
+    po->normal_z = pi->normal_z;
 }
 
 
@@ -182,6 +327,9 @@ void pointBodyToWorld(PointType const * const pi, PointType * const po)
     po->y = p_global(1);
     po->z = p_global(2);
     po->intensity = pi->intensity;
+    po->normal_x = pi->normal_x;
+    po->normal_y = pi->normal_y;
+    po->normal_z = pi->normal_z;
 }
 
 template<typename T>
@@ -204,6 +352,9 @@ void RGBpointBodyToWorld(PointType const * const pi, PointType * const po)
     po->y = p_global(1);
     po->z = p_global(2);
     po->intensity = pi->intensity;
+    po->normal_x = pi->normal_x;
+    po->normal_y = pi->normal_y;
+    po->normal_z = pi->normal_z;
 }
 
 void RGBpointBodyLidarToIMU(PointType const * const pi, PointType * const po)
@@ -392,10 +543,30 @@ void map_incremental()
     PointVector PointNoNeedDownsample;
     PointToAdd.reserve(feats_down_size);
     PointNoNeedDownsample.reserve(feats_down_size);
+
+    laserCloudCleaned->clear();
+
     for (int i = 0; i < feats_down_size; i++)
     {
         /* transform to world frame */
         pointBodyToWorld(&(feats_down_body->points[i]), &(feats_down_world->points[i]));
+
+        // Delete mirror surface points
+        if (is_point_on_mirror_surface(feats_down_world->points[i], confirmed_specular_planes))
+            continue;
+
+        // Delete mirror occluded points
+        Eigen::Vector3d lidar_origin(pos_lid(0), pos_lid(1), pos_lid(2));
+        if (is_point_occluded_by_mirror(feats_down_world->points[i], lidar_origin, confirmed_specular_planes))
+            continue;
+
+        // Specular quarantine threshold check
+        if (fused_scores[i] > specular_quarantine_threshold)
+            continue;
+
+        // Add to cleaned cloud
+        laserCloudCleaned->push_back(feats_down_world->points[i]);
+
         /* decide if need add to map */
         if (!Nearest_Points[i].empty() && flg_EKF_inited)
         {
@@ -420,6 +591,7 @@ void map_incremental()
                     break;
                 }
             }
+            
             if (need_add) PointToAdd.push_back(feats_down_world->points[i]);
         }
         else
@@ -435,9 +607,241 @@ void map_incremental()
     kdtree_incremental_time = omp_get_wtime() - st_time;
 }
 
+void update_specular_history()
+{
+    // Push current frame to history (skip empty frames)
+    if (specular_frame && !specular_frame->empty())
+    {
+        specular_history.push_back(specular_frame);
+    }
+    
+    // Control history length
+    while (specular_history.size() > specular_history_length)
+    {
+        specular_history.pop_front();
+    }
+    
+    // Clear and rebuild history cloud with temporal decay
+    specular_history_cloud->clear();
+    int frame_count = specular_history.size();
+    for (int i = 0; i < frame_count; i++)
+    {
+        auto &frame = specular_history[i];
+        if (frame && !frame->empty())
+        {
+            // Temporal decay: newer frames have higher weight
+            float decay_factor = static_cast<float>(i + 1) / frame_count;  // 1/frame_count to 1.0
+            
+            for (auto &pt : frame->points)
+            {
+                PointType decayed_pt = pt;
+                decayed_pt.intensity *= decay_factor;
+                specular_history_cloud->push_back(decayed_pt);
+            }
+        }
+    }
+}
+
+vector<PointCloudXYZI::Ptr> extract_specular_clusters()
+{
+    vector<PointCloudXYZI::Ptr> clusters;
+    
+    if (specular_history_cloud->empty())
+    {
+        return clusters;
+    }
+    
+    // PCL Euclidean clustering
+    pcl::search::KdTree<PointType>::Ptr tree(new pcl::search::KdTree<PointType>);
+    tree->setInputCloud(specular_history_cloud);
+    
+    vector<pcl::PointIndices> cluster_indices;
+    pcl::EuclideanClusterExtraction<PointType> ec;
+    ec.setClusterTolerance(specular_cluster_tolerance);  // Distance tolerance
+    ec.setMinClusterSize(specular_min_cluster_size);     // Minimum cluster size
+    ec.setMaxClusterSize(specular_max_cluster_size);  // Maximum cluster size
+    ec.setSearchMethod(tree);
+    ec.setInputCloud(specular_history_cloud);
+    ec.extract(cluster_indices);
+    
+    // Extract clusters
+    for (auto &indices : cluster_indices)
+    {
+        PointCloudXYZI::Ptr cluster(new PointCloudXYZI());
+        for (auto &idx : indices.indices)
+        {
+            cluster->push_back(specular_history_cloud->points[idx]);
+        }
+        clusters.push_back(cluster);
+    }
+    
+    return clusters;
+}
+
+void update_confirmed_specular_planes(const vector<SpecularPlane> &detected_planes)
+{
+    vector<SpecularPlane> updated;
+
+    for (const auto &curr : detected_planes)
+    {
+        bool matched = false;
+        Eigen::Vector3f n1(curr.coefficients.x(), curr.coefficients.y(), curr.coefficients.z());
+        n1.normalize();
+
+        for (auto old : confirmed_specular_planes)
+        {
+            Eigen::Vector3f n2(old.coefficients.x(), old.coefficients.y(), old.coefficients.z());
+            n2.normalize();
+
+            float cosang = fabs(n1.dot(n2));
+            cosang = std::min(1.0f, std::max(-1.0f, cosang));
+            float angle_deg = acos(cosang) * 180.0f / M_PI;
+
+            float dist = (curr.centroid.head<3>() - old.centroid.head<3>()).norm();
+
+            if (angle_deg < specular_match_angle_deg && dist < specular_match_dist)
+            {
+                SpecularPlane merged = curr;
+                merged.stable_count = old.stable_count + 1;
+                updated.push_back(merged);
+                matched = true;
+                break;
+            }
+        }
+
+        if (!matched)
+        {
+            SpecularPlane fresh = curr;
+            fresh.stable_count = 1;
+            updated.push_back(fresh);
+        }
+    }
+
+    confirmed_specular_planes.clear();
+    for (const auto &p : updated)
+    {
+        if (p.stable_count >= specular_confirm_min_stable)
+            confirmed_specular_planes.push_back(p);
+    }
+}
+
+void purge_mirror_occluded_points_from_map()
+{
+    PointVector().swap(ikdtree.PCL_Storage);
+    ikdtree.flatten(ikdtree.Root_Node, ikdtree.PCL_Storage, NOT_RECORD);
+
+    PointVector kept_points;
+    kept_points.reserve(ikdtree.PCL_Storage.size());
+
+    for (const auto &pt : ikdtree.PCL_Storage)
+    {
+        Eigen::Vector3d lidar_origin(pos_lid(0), pos_lid(1), pos_lid(2));
+
+        if (is_point_on_mirror_surface(pt, confirmed_specular_planes))
+            continue;
+
+        if (is_point_occluded_by_mirror(pt, lidar_origin, confirmed_specular_planes))
+            continue;
+
+        kept_points.push_back(pt);
+    }
+
+    ikdtree.Build(kept_points);
+}
+
+void extract_specular_planes(const vector<PointCloudXYZI::Ptr> &clusters)
+{
+    specular_planes.clear();
+
+    for (auto &cluster : clusters)
+    {
+        if (cluster->size() < specular_min_plane_points) continue;
+
+        pcl::SACSegmentation<PointType> seg;
+        pcl::ModelCoefficients::Ptr coefficients(new pcl::ModelCoefficients);
+        pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
+
+        seg.setOptimizeCoefficients(true);
+        seg.setModelType(pcl::SACMODEL_PLANE);
+        seg.setMethodType(pcl::SAC_RANSAC);
+        seg.setDistanceThreshold(specular_plane_distance_threshold);
+        seg.setInputCloud(cluster);
+        seg.segment(*inliers, *coefficients);
+
+        if (inliers->indices.size() < specular_min_plane_points) continue;
+
+        float total_score = 0.0f;
+        for (auto &idx : inliers->indices)
+            total_score += cluster->points[idx].intensity;
+        float avg_score = total_score / inliers->indices.size();
+
+        if (avg_score < specular_plane_score_threshold) continue;
+
+        Eigen::Vector4f centroid(0, 0, 0, 0);
+        Eigen::Vector4f bbox_min(FLT_MAX, FLT_MAX, FLT_MAX, 0);
+        Eigen::Vector4f bbox_max(-FLT_MAX, -FLT_MAX, -FLT_MAX, 0);
+
+        for (auto &idx : inliers->indices)
+        {
+            const PointType &pt = cluster->points[idx];
+            centroid += Eigen::Vector4f(pt.x, pt.y, pt.z, 0);
+            bbox_min = bbox_min.cwiseMin(Eigen::Vector4f(pt.x, pt.y, pt.z, 0));
+            bbox_max = bbox_max.cwiseMax(Eigen::Vector4f(pt.x, pt.y, pt.z, 0));
+        }
+        centroid /= inliers->indices.size();
+
+        Eigen::Vector3f n(coefficients->values[0], coefficients->values[1], coefficients->values[2]);
+        n.normalize();
+
+        Eigen::Vector3f u_dir, v_dir;
+        build_plane_basis(n, u_dir, v_dir);
+
+        float u_min = FLT_MAX, u_max = -FLT_MAX;
+        float v_min = FLT_MAX, v_max = -FLT_MAX;
+
+        Eigen::Vector3f c = centroid.head<3>();
+        for (auto &idx : inliers->indices)
+        {
+            Eigen::Vector3f p(cluster->points[idx].x, cluster->points[idx].y, cluster->points[idx].z);
+            Eigen::Vector3f rel = p - c;
+            float u = rel.dot(u_dir);
+            float v = rel.dot(v_dir);
+            u_min = std::min(u_min, u);
+            u_max = std::max(u_max, u);
+            v_min = std::min(v_min, v);
+            v_max = std::max(v_max, v);
+        }
+
+        float width = u_max - u_min;
+        float height = v_max - v_min;
+        if (width < specular_min_plane_width || height < specular_min_plane_height)
+            continue;
+
+        SpecularPlane plane;
+        plane.coefficients = Eigen::Vector4f(coefficients->values[0], coefficients->values[1],
+                                             coefficients->values[2], coefficients->values[3]);
+        plane.centroid = centroid;
+        plane.bbox_min = bbox_min;
+        plane.bbox_max = bbox_max;
+        plane.avg_score = avg_score;
+        plane.point_count = inliers->indices.size();
+        plane.u_dir = u_dir;
+        plane.v_dir = v_dir;
+        plane.u_min = u_min;
+        plane.u_max = u_max;
+        plane.v_min = v_min;
+        plane.v_max = v_max;
+        plane.stable_count = 1;
+
+        specular_planes.push_back(plane);
+    }
+
+    update_confirmed_specular_planes(specular_planes);
+}
+
 PointCloudXYZI::Ptr pcl_wait_pub(new PointCloudXYZI(500000, 1));
 PointCloudXYZI::Ptr pcl_wait_save(new PointCloudXYZI());
-void publish_frame_world(const ros::Publisher & pubLaserCloudFull)
+void publish_frame_world(const ros::Publisher & pubLaserCloudFull, const PointCloudXYZI::Ptr & laserCloudCleaned, const ros::Publisher & pubLaserCloudCleaned)
 {
     if(scan_pub_en)
     {
@@ -452,11 +856,47 @@ void publish_frame_world(const ros::Publisher & pubLaserCloudFull)
                                 &laserCloudWorld->points[i]);
         }
 
+        // Filter occluded points for full cloud
+        PointCloudXYZI::Ptr laserCloudWorldFiltered(new PointCloudXYZI());
+        Eigen::Vector3d lidar_origin(pos_lid(0), pos_lid(1), pos_lid(2));
+
+        for (const auto &pt : laserCloudWorld->points)
+        {
+            if (is_point_on_mirror_surface(pt, confirmed_specular_planes))
+                continue;
+
+            if (is_point_occluded_by_mirror(pt, lidar_origin, confirmed_specular_planes))
+                continue;
+
+            laserCloudWorldFiltered->push_back(pt);
+        }
+
         sensor_msgs::PointCloud2 laserCloudmsg;
-        pcl::toROSMsg(*laserCloudWorld, laserCloudmsg);
+        pcl::toROSMsg(*laserCloudWorldFiltered, laserCloudmsg);
         laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time);
         laserCloudmsg.header.frame_id = "camera_init";
         pubLaserCloudFull.publish(laserCloudmsg);
+
+        // Filter cleaned cloud
+        PointCloudXYZI::Ptr laserCloudCleanedFiltered(new PointCloudXYZI());
+        for (const auto &pt : *laserCloudCleaned)
+        {
+            if (is_point_on_mirror_surface(pt, confirmed_specular_planes))
+                continue;
+
+            if (is_point_occluded_by_mirror(pt, lidar_origin, confirmed_specular_planes))
+                continue;
+
+            laserCloudCleanedFiltered->push_back(pt);
+        }
+
+        // Publish cleaned cloud (already in world frame)
+        sensor_msgs::PointCloud2 laserCloudCleanedMsg;
+        pcl::toROSMsg(*laserCloudCleanedFiltered, laserCloudCleanedMsg);
+        laserCloudCleanedMsg.header.stamp = ros::Time().fromSec(lidar_end_time);
+        laserCloudCleanedMsg.header.frame_id = "camera_init";
+        pubLaserCloudCleaned.publish(laserCloudCleanedMsg);
+
         publish_count -= PUBFRAME_PERIOD;
     }
 
@@ -535,6 +975,98 @@ void publish_map(const ros::Publisher & pubLaserCloudMap)
     pubLaserCloudMap.publish(laserCloudMap);
 }
 
+void publish_cleaned_map(const ros::Publisher & pubLaserCloudCleanedMap)
+{
+    sensor_msgs::PointCloud2 laserCloudMapCleaned;
+    pcl::toROSMsg(*featsFromCleanedMap, laserCloudMapCleaned);
+    laserCloudMapCleaned.header.stamp = ros::Time().fromSec(lidar_end_time);
+    laserCloudMapCleaned.header.frame_id = "camera_init";
+    pubLaserCloudCleanedMap.publish(laserCloudMapCleaned);
+}
+
+void publish_specular_frame(const ros::Publisher & pubSpecularFrame)
+{
+    if (!specular_frame || specular_frame->empty()) return;
+    
+    sensor_msgs::PointCloud2 cloud_msg;
+    pcl::toROSMsg(*specular_frame, cloud_msg);
+    cloud_msg.header.stamp = ros::Time().fromSec(lidar_end_time);
+    cloud_msg.header.frame_id = "camera_init";
+    pubSpecularFrame.publish(cloud_msg);
+}
+
+void publish_specular_history(const ros::Publisher & pubSpecularHistory)
+{
+    if (specular_history_cloud->empty()) return;
+    
+    sensor_msgs::PointCloud2 cloud_msg;
+    pcl::toROSMsg(*specular_history_cloud, cloud_msg);
+    cloud_msg.header.stamp = ros::Time().fromSec(lidar_end_time);
+    cloud_msg.header.frame_id = "camera_init";
+    pubSpecularHistory.publish(cloud_msg);
+}
+
+void publish_specular_planes(const ros::Publisher & pubSpecularPlanes)
+{
+    // Clear previous markers
+    visualization_msgs::Marker delete_marker;
+    delete_marker.header.frame_id = "camera_init";
+    delete_marker.header.stamp = ros::Time().fromSec(lidar_end_time);
+    delete_marker.ns = "specular_planes";
+    delete_marker.id = 0;
+    delete_marker.action = visualization_msgs::Marker::DELETEALL;
+    pubSpecularPlanes.publish(delete_marker);
+    
+    static int marker_id = 0;
+    
+    for (auto &plane : specular_planes)
+    {
+        visualization_msgs::Marker marker;
+        marker.header.frame_id = "camera_init";
+        marker.header.stamp = ros::Time().fromSec(lidar_end_time);
+        marker.ns = "specular_planes";
+        marker.id = marker_id++;
+        marker.type = visualization_msgs::Marker::CUBE;
+        marker.action = visualization_msgs::Marker::ADD;
+        
+        // Set position and orientation from plane normal
+        marker.pose.position.x = plane.centroid.x();
+        marker.pose.position.y = plane.centroid.y();
+        marker.pose.position.z = plane.centroid.z();
+        
+        // Create quaternion from plane normal
+        Eigen::Vector3f normal(plane.coefficients.x(), plane.coefficients.y(), plane.coefficients.z());
+        normal.normalize();
+        Eigen::Vector3f up(0, 0, 1);
+        Eigen::Vector3f axis = up.cross(normal);
+        float angle = acos(up.dot(normal));
+        if (axis.norm() > 1e-6) {
+            axis.normalize();
+            marker.pose.orientation.x = axis.x() * sin(angle/2);
+            marker.pose.orientation.y = axis.y() * sin(angle/2);
+            marker.pose.orientation.z = axis.z() * sin(angle/2);
+            marker.pose.orientation.w = cos(angle/2);
+        } else {
+            marker.pose.orientation.w = 1.0;
+        }
+        
+        // Set size based on bounding box
+        marker.scale.x = plane.bbox_max.x() - plane.bbox_min.x();
+        marker.scale.y = plane.bbox_max.y() - plane.bbox_min.y();
+        marker.scale.z = 0.01;  // Thin plane
+        
+        // Color based on average score
+        marker.color.r = plane.avg_score;
+        marker.color.g = 0.0;
+        marker.color.b = 1.0 - plane.avg_score;
+        marker.color.a = 0.7;
+        
+        marker.lifetime = ros::Duration(1.0);
+        
+        pubSpecularPlanes.publish(marker);
+    }
+}
+
 template<typename T>
 void set_posestamp(T & out)
 {
@@ -602,7 +1134,18 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
     double match_start = omp_get_wtime();
     laserCloudOri->clear(); 
     corr_normvect->clear(); 
-    total_residual = 0.0; 
+    total_residual = 0.0;
+    
+    // Effective point indices and specular frame
+    vector<int> effective_indices; 
+
+    // Vectors to store dynamic scores
+    vector<double> residual_scores(feats_down_size, 0.0);
+    vector<double> nn_spread_scores(feats_down_size, 0.0); 
+    vector<bool> is_high_specular(feats_down_size, false); 
+
+    fused_scores.resize(feats_down_size);
+    fused_scores.assign(feats_down_size, 0.0); 
 
     /** closest surface search and residual computation **/
     #ifdef MP_EN
@@ -655,6 +1198,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
     }
     
     effct_feat_num = 0;
+    effective_indices.reserve(feats_down_size);
 
     for (int i = 0; i < feats_down_size; i++)
     {
@@ -662,6 +1206,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         {
             laserCloudOri->points[effct_feat_num] = feats_down_body->points[i];
             corr_normvect->points[effct_feat_num] = normvec->points[i];
+            effective_indices.push_back(i);  // Store original index
             total_residual += res_last[i];
             effct_feat_num ++;
         }
@@ -676,6 +1221,40 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
 
     res_mean_last = total_residual / effct_feat_num;
     match_time  += omp_get_wtime() - match_start;
+    
+    // Compute residual scores and nn spread scores for effective points
+    for (int i = 0; i < effct_feat_num; i++)
+    {
+        int orig_idx = effective_indices[i];
+        
+        // Residual score: higher residual -> higher suspicion, normalized by specular_residual_scale
+        double residual = res_last[orig_idx];
+        residual_scores[orig_idx] = min(1.0, residual / specular_residual_scale);
+        
+        // NN spread score: compute geometric dispersion of nearest neighbors
+        auto &points_near = Nearest_Points[orig_idx];
+        if (points_near.size() >= 3)
+        {
+            Eigen::Vector3d centroid(0, 0, 0);
+            for (auto &pt : points_near)
+            {
+                centroid += Eigen::Vector3d(pt.x, pt.y, pt.z);
+            }
+            centroid /= points_near.size();
+            
+            double dispersion = 0.0;
+            for (auto &pt : points_near)
+            {
+                Eigen::Vector3d diff(pt.x - centroid.x(), pt.y - centroid.y(), pt.z - centroid.z());
+                dispersion += diff.squaredNorm();
+            }
+            dispersion /= points_near.size();
+            
+            // Normalize dispersion using specular_nn_spread_scale
+            nn_spread_scores[orig_idx] = min(1.0, dispersion / specular_nn_spread_scale);
+        }
+    }
+    
     double solve_start_  = omp_get_wtime();
     
     /*** Computation of Measuremnt Jacobian matrix H and measurents vector ***/
@@ -711,14 +1290,66 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
 
         /*** Measuremnt: distance to the closest surface/corner ***/
         ekfom_data.h(i) = -norm_p.intensity;
+        
+        // Specular-aware residual weighting
+        if (specular_enable)
+        {
+            int orig_idx = effective_indices[i];
+            
+            double scan_score = feats_down_body->points[orig_idx].normal_x;
+            double residual_score = residual_scores[orig_idx];
+            double nn_spread_score = nn_spread_scores[orig_idx];
+            
+            // Fuse scores using configured weights
+            double total_weight = specular_scan_score_weight + specular_residual_weight + specular_nn_spread_weight;
+            if (total_weight > 0)
+            {
+                double fused_score = (specular_scan_score_weight * scan_score +
+                                    specular_residual_weight * residual_score +
+                                    specular_nn_spread_weight * nn_spread_score) / total_weight;
+                fused_score = min(1.0, max(0.0, fused_score));
+
+                fused_scores[orig_idx] = fused_score;
+                
+                // Compute measurement weight: lower weight for suspicious points
+                double meas_weight = max(specular_min_measurement_weight, 1.0 - fused_score);
+                double sqrt_weight = sqrt(meas_weight);
+                
+                // Apply weight to Jacobian and residual
+                ekfom_data.h_x.row(i) *= sqrt_weight;
+                ekfom_data.h(i) *= sqrt_weight;
+
+                // Generate specular frame point if fused_score > threshold
+                if (fused_score > 0.35)
+                {
+                    PointType spec_pt;
+                    spec_pt.x = feats_down_world->points[orig_idx].x;
+                    spec_pt.y = feats_down_world->points[orig_idx].y;
+                    spec_pt.z = feats_down_world->points[orig_idx].z;
+                    spec_pt.intensity = fused_score;
+                    specular_frame->push_back(spec_pt);
+                    is_high_specular[orig_idx] = true;
+                }
+            }
+        }
     }
     solve_time += omp_get_wtime() - solve_start_;
+
+    // Create cleaned cloud by removing high specular points
+    laserCloudCleaned.reset(new PointCloudXYZI());
+    for (int i = 0; i < feats_down_size; i++) {
+        if (!is_high_specular[i]) {
+            laserCloudCleaned->push_back(feats_down_body->points[i]);
+        }
+    }
 }
 
 int main(int argc, char** argv)
 {
     ros::init(argc, argv, "laserMapping");
     ros::NodeHandle nh;
+
+    laserCloudCleaned.reset(new PointCloudXYZI());
 
     nh.param<bool>("publish/path_en",path_en, true);
     nh.param<bool>("publish/scan_publish_en",scan_pub_en, true);
@@ -753,6 +1384,64 @@ int main(int argc, char** argv)
     nh.param<int>("pcd_save/interval", pcd_save_interval, -1);
     nh.param<vector<double>>("mapping/extrinsic_T", extrinT, vector<double>());
     nh.param<vector<double>>("mapping/extrinsic_R", extrinR, vector<double>());
+    
+    // Specular-aware parameters
+    nh.param<bool>("specular/enable", specular_enable, true);
+    nh.param<bool>("specular/quarantine_enable", specular_quarantine_enable, true);
+    nh.param<double>("specular/residual_scale", specular_residual_scale, 1.0);
+    nh.param<double>("specular/nn_spread_scale", specular_nn_spread_scale, 1.0);
+    nh.param<double>("specular/scan_score_weight", specular_scan_score_weight, 0.3);
+    nh.param<double>("specular/residual_weight", specular_residual_weight, 0.4);
+    nh.param<double>("specular/nn_spread_weight", specular_nn_spread_weight, 0.3);
+    nh.param<double>("specular/min_measurement_weight", specular_min_measurement_weight, 0.2);
+    nh.param<double>("specular/quarantine_threshold", specular_quarantine_threshold, 0.7);
+    
+    // Specular clustering parameters
+    nh.param<double>("specular/cluster_tolerance", specular_cluster_tolerance, 0.5);
+    nh.param<int>("specular/min_cluster_size", specular_min_cluster_size, 10);
+    nh.param<int>("specular/max_cluster_size", specular_max_cluster_size, 10000);
+    
+    // Specular plane fitting parameters
+    nh.param<int>("specular/min_plane_points", specular_min_plane_points, 20);
+    nh.param<double>("specular/plane_distance_threshold", specular_plane_distance_threshold, 0.02);
+    nh.param<double>("specular/plane_score_threshold", specular_plane_score_threshold, 0.35);
+    
+    // Specular plane confirmation and purge parameters
+    nh.param<int>("specular/confirm_min_stable", specular_confirm_min_stable, 3);
+    nh.param<float>("specular/surface_eps", specular_surface_eps, 0.05f);
+    nh.param<int>("specular/rebuild_interval", specular_rebuild_interval, 20);
+    nh.param<float>("specular/min_plane_width", specular_min_plane_width, 0.3f);
+    nh.param<float>("specular/min_plane_height", specular_min_plane_height, 0.3f);
+    nh.param<float>("specular/match_angle_deg", specular_match_angle_deg, 10.0f);
+    nh.param<float>("specular/match_dist", specular_match_dist, 0.3f);
+    
+    double preprocess_intensity_ratio_threshold = 2.0;
+    double preprocess_intensity_ratio_weight = 0.3;
+    double preprocess_range_jump_threshold = 0.5;
+    double preprocess_range_jump_weight = 0.3;
+    double preprocess_edge_structure_bonus = 0.2;
+    double preprocess_nn_spread_threshold = 0.05;
+    double preprocess_nn_spread_weight = 0.2;
+    
+    nh.param<double>("preprocess/specular_intensity_ratio_threshold", preprocess_intensity_ratio_threshold, 2.0);
+    nh.param<double>("preprocess/specular_intensity_ratio_weight", preprocess_intensity_ratio_weight, 0.3);
+    nh.param<double>("preprocess/specular_range_jump_threshold", preprocess_range_jump_threshold, 0.5);
+    nh.param<double>("preprocess/specular_range_jump_weight", preprocess_range_jump_weight, 0.3);
+    nh.param<double>("preprocess/specular_edge_structure_bonus", preprocess_edge_structure_bonus, 0.2);
+    nh.param<double>("preprocess/specular_nn_spread_threshold", preprocess_nn_spread_threshold, 0.05);
+    nh.param<double>("preprocess/specular_nn_spread_weight", preprocess_nn_spread_weight, 0.2);
+    
+    // Set specular parameters for preprocessor
+    p_pre->set_specular_parameters(
+        specular_enable,
+        preprocess_intensity_ratio_threshold,
+        preprocess_intensity_ratio_weight,
+        preprocess_range_jump_threshold,
+        preprocess_range_jump_weight,
+        preprocess_edge_structure_bonus,
+        preprocess_nn_spread_threshold,
+        preprocess_nn_spread_weight
+    );
     cout<<"p_pre->lidar_type "<<p_pre->lidar_type<<endl;
     
     path.header.stamp    = ros::Time::now();
@@ -812,10 +1501,22 @@ int main(int argc, char** argv)
             ("/cloud_effected", 100000);
     ros::Publisher pubLaserCloudMap = nh.advertise<sensor_msgs::PointCloud2>
             ("/Laser_map", 100000);
+    ros::Publisher pubLaserCloudCleanedMap = nh.advertise<sensor_msgs::PointCloud2>
+            ("/Laser_map_cleaned", 100000);
     ros::Publisher pubOdomAftMapped = nh.advertise<nav_msgs::Odometry> 
             ("/Odometry", 100000);
     ros::Publisher pubPath          = nh.advertise<nav_msgs::Path> 
             ("/path", 100000);
+    ros::Publisher pubSpecularFrame = nh.advertise<sensor_msgs::PointCloud2>
+            ("/specular_frame", 100000);
+    ros::Publisher pubSpecularHistory = nh.advertise<sensor_msgs::PointCloud2>
+            ("/specular_history", 100000);
+    ros::Publisher pubSpecularPlanes = nh.advertise<visualization_msgs::Marker>
+            ("/specular_planes", 100000);
+    ros::Publisher pubLaserCloudCleaned = nh.advertise<sensor_msgs::PointCloud2>
+            ("/laser_cloud_cleaned", 100000);
+    pubCleanedCloud = nh.advertise<sensor_msgs::PointCloud2>
+            ("/cloud_cleaned", 100000);
 //------------------------------------------------------------------------------------------------------
     signal(SIGINT, SigHandle);
     ros::Rate rate(5000);
@@ -826,6 +1527,9 @@ int main(int argc, char** argv)
         ros::spinOnce();
         if(sync_packages(Measures)) 
         {
+            // Initialize specular frame for this scan
+            specular_frame.reset(new PointCloudXYZI());
+            
             if (flg_first_scan)
             {
                 first_lidar_time = Measures.lidar_beg_time;
@@ -897,14 +1601,6 @@ int main(int argc, char** argv)
             fout_pre<<setw(20)<<Measures.lidar_beg_time - first_lidar_time<<" "<<euler_cur.transpose()<<" "<< state_point.pos.transpose()<<" "<<ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<< " " << state_point.vel.transpose() \
             <<" "<<state_point.bg.transpose()<<" "<<state_point.ba.transpose()<<" "<<state_point.grav<< endl;
 
-            if(0) // If you need to see map point, change to "if(1)"
-            {
-                PointVector ().swap(ikdtree.PCL_Storage);
-                ikdtree.flatten(ikdtree.Root_Node, ikdtree.PCL_Storage, NOT_RECORD);
-                featsFromMap->clear();
-                featsFromMap->points = ikdtree.PCL_Storage;
-            }
-
             pointSearchInd_surf.resize(feats_down_size);
             Nearest_Points.resize(feats_down_size);
             int  rematch_num = 0;
@@ -933,13 +1629,62 @@ int main(int argc, char** argv)
             t3 = omp_get_wtime();
             map_incremental();
             t5 = omp_get_wtime();
+
+            /*** Update specular history ***/
+            update_specular_history();
+
+            /*** Extract specular clusters and planes ***/
+            auto clusters = extract_specular_clusters();
+            extract_specular_planes(clusters);
+
+            /*** Periodically purge map ***/
+            specular_rebuild_counter++;
+            if (!confirmed_specular_planes.empty() &&
+                specular_rebuild_counter >= specular_rebuild_interval)
+            {
+                purge_mirror_occluded_points_from_map();
+                specular_rebuild_counter = 0;
+            }
+
+            PointVector().swap(ikdtree.PCL_Storage);
+            ikdtree.flatten(ikdtree.Root_Node, ikdtree.PCL_Storage, NOT_RECORD);
+
+            featsFromMap->clear();
+            featsFromMap->points = ikdtree.PCL_Storage;
+
+            featsFromCleanedMap->clear();
+            for (const auto &pt : featsFromMap->points)
+            {
+                Eigen::Vector3d lidar_origin(pos_lid(0), pos_lid(1), pos_lid(2));
+
+                if (is_point_on_mirror_surface(pt, confirmed_specular_planes))
+                    continue;
+
+                if (is_point_occluded_by_mirror(pt, lidar_origin, confirmed_specular_planes))
+                    continue;
+
+                featsFromCleanedMap->push_back(pt);
+            }
             
             /******* Publish points *******/
             if (path_en)                         publish_path(pubPath);
-            if (scan_pub_en || pcd_save_en)      publish_frame_world(pubLaserCloudFull);
+            if (scan_pub_en || pcd_save_en)      publish_frame_world(pubLaserCloudFull, laserCloudCleaned, pubLaserCloudCleaned);
             if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body);
             // publish_effect_world(pubLaserCloudEffect);
-            // publish_map(pubLaserCloudMap);
+
+            // Publish cleaned cloud
+            sensor_msgs::PointCloud2 msg;
+            pcl::toROSMsg(*laserCloudCleaned, msg);
+            msg.header.stamp = ros::Time().fromSec(lidar_end_time);
+            msg.header.frame_id = "map";
+            pubCleanedCloud.publish(msg);
+            publish_map(pubLaserCloudMap);
+            publish_cleaned_map(pubLaserCloudCleanedMap);
+            
+            /******* Publish specular data *******/
+            publish_specular_frame(pubSpecularFrame);
+            publish_specular_history(pubSpecularHistory);
+            publish_specular_planes(pubSpecularPlanes);
 
             /*** Debug variables ***/
             if (runtime_pos_log)

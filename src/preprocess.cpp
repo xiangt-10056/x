@@ -4,7 +4,9 @@
 #define RETURN0AND1 0x10
 
 Preprocess::Preprocess()
-  :feature_enabled(0), lidar_type(AVIA), blind(0.01), point_filter_num(1)
+  :feature_enabled(0), lidar_type(AVIA), blind(0.01), point_filter_num(1), specular_enabled(true),
+   intensity_ratio_threshold_(2.0), intensity_ratio_weight_(0.3), range_jump_threshold_(0.5), range_jump_weight_(0.3),
+   edge_structure_bonus_(0.2), nn_spread_threshold_(0.05), nn_spread_weight_(0.2)
 {
   inf_bound = 10;
   N_SCANS   = 6;
@@ -39,6 +41,26 @@ void Preprocess::set(bool feat_en, int lid_type, double bld, int pfilt_num)
   lidar_type = lid_type;
   blind = bld;
   point_filter_num = pfilt_num;
+}
+
+void Preprocess::set_specular_parameters(
+  bool enable_specular,
+  double intensity_ratio_threshold,
+  double intensity_ratio_weight,
+  double range_jump_threshold,
+  double range_jump_weight,
+  double edge_structure_bonus,
+  double nn_spread_threshold,
+  double nn_spread_weight)
+{
+  specular_enabled = enable_specular;
+  intensity_ratio_threshold_ = intensity_ratio_threshold;
+  intensity_ratio_weight_ = intensity_ratio_weight;
+  range_jump_threshold_ = range_jump_threshold;
+  range_jump_weight_ = range_jump_weight;
+  edge_structure_bonus_ = edge_structure_bonus;
+  nn_spread_threshold_ = nn_spread_threshold;
+  nn_spread_weight_ = nn_spread_weight;
 }
 
 
@@ -143,6 +165,12 @@ void Preprocess::oust64_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
       types[linesize].range = sqrt(pl[linesize].x * pl[linesize].x + pl[linesize].y * pl[linesize].y);
       give_feature(pl, types);
     }
+    
+    // Compute specular scores for the surface points
+    if (specular_enabled)
+    {
+      compute_specular_scores(pl_surf);
+    }
   }
   else
   {
@@ -169,6 +197,12 @@ void Preprocess::oust64_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
       added_pt.curvature = pl_orig.points[i].t * time_unit_scale; // curvature unit: ms
 
       pl_surf.points.push_back(added_pt);
+    }
+    
+    // Compute specular scores for the surface points
+    if (specular_enabled)
+    {
+      compute_specular_scores(pl_surf);
     }
   }
 }
@@ -344,6 +378,12 @@ void Preprocess::velodyne_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
           }
         }
       }
+    }
+    
+    // Compute specular scores for the surface points
+    if (specular_enabled)
+    {
+      compute_specular_scores(pl_surf);
     }
 }
 
@@ -627,6 +667,9 @@ void Preprocess::give_feature(pcl::PointCloud<PointType> &pl, vector<orgtype> &t
         ap.z = pl[j].z;
         ap.intensity = pl[j].intensity;
         ap.curvature = pl[j].curvature;
+        ap.normal_x = 0;
+        ap.normal_y = 0;
+        ap.normal_z = 0;
         pl_surf.push_back(ap);
 
         last_surface = -1;
@@ -641,6 +684,8 @@ void Preprocess::give_feature(pcl::PointCloud<PointType> &pl, vector<orgtype> &t
       if(last_surface != -1)
       {
         PointType ap;
+        ap.x = 0; ap.y = 0; ap.z = 0; ap.intensity = 0; ap.curvature = 0;
+        ap.normal_x = 0; ap.normal_y = 0; ap.normal_z = 0;
         for(uint k=last_surface; k<j; k++)
         {
           ap.x += pl[k].x;
@@ -654,6 +699,9 @@ void Preprocess::give_feature(pcl::PointCloud<PointType> &pl, vector<orgtype> &t
         ap.z /= (j-last_surface);
         ap.intensity /= (j-last_surface);
         ap.curvature /= (j-last_surface);
+        ap.normal_x = 0;
+        ap.normal_y = 0;
+        ap.normal_z = 0;
         pl_surf.push_back(ap);
       }
       last_surface = -1;
@@ -813,4 +861,178 @@ bool Preprocess::edge_jump_judge(const PointCloudXYZI &pl, vector<orgtype> &type
   }
   
   return true;
+}
+
+void Preprocess::compute_specular_scores(PointCloudXYZI &pl)
+{
+  int plsize = pl.size();
+  
+  if (plsize == 0) return;
+  
+  for (int i = 0; i < plsize; i++)
+  {
+    // Compute individual heuristics
+    double intensity_score = compute_intensity_ratio(pl, i, 3);
+    double range_jump_score = compute_range_jump(pl, i, 3);
+    double edge_penalty = compute_edge_structure_penalty(pl, i, 3);
+    
+    // Normalize weights to sum to 1
+    double total_weight = intensity_ratio_weight_ + range_jump_weight_ + nn_spread_weight_;
+    if (total_weight < 1e-6) total_weight = 1.0;
+    
+    double w_intensity = intensity_ratio_weight_ / total_weight;
+    double w_range = range_jump_weight_ / total_weight;
+    double w_edge = nn_spread_weight_ / total_weight;
+    
+    // Combine scores
+    double combined_score = w_intensity * intensity_score +
+                           w_range * range_jump_score +
+                           w_edge * edge_penalty;
+    
+    // Apply edge structure bonus: reduce score if it looks like real edge
+    combined_score = combined_score * (1.0 - edge_structure_bonus_ * (1.0 - edge_penalty));
+    
+    // Clamp to [0, 1]
+    combined_score = max(0.0, min(1.0, combined_score));
+    
+    // Store in point's normal fields
+    pl[i].normal_x = combined_score;        // Specular suspicion score
+    pl[i].normal_y = intensity_score;       // Intensity ratio (auxiliary)
+    pl[i].normal_z = range_jump_score;      // Range jump (auxiliary)
+  }
+}
+
+double Preprocess::compute_intensity_ratio(const PointCloudXYZI &pl, int idx, int neighborhood_size)
+{
+  if (pl.size() < 3) return 0.0;
+
+  idx = max(0, min((int)pl.size() - 1, idx));
+  double curr_intensity = pl[idx].intensity;
+  
+  // Compute neighborhood intensity average
+  double intensity_sum = 0.0;
+  int count = 0;
+  
+  int start = max(0, idx - neighborhood_size);
+  int end = min((int)pl.size() - 1, idx + neighborhood_size);
+  
+  for (int i = start; i <= end; i++)
+  {
+    if (i != idx)
+    {
+      intensity_sum += pl[i].intensity;
+      count++;
+    }
+  }
+  
+  if (count == 0) return 0.0;
+  double avg_intensity = intensity_sum / count;
+  
+  // Avoid division by zero
+  if (avg_intensity < 1e-6) return 0.0;
+  
+  double ratio = curr_intensity / (avg_intensity + 1e-6);
+  
+  // Normalize ratio to [0, 1]
+  // Very high intensity ratio -> suspicious
+  double ratio_score = 0.0;
+  if (ratio > intensity_ratio_threshold_)
+  {
+    ratio_score = min(1.0, (ratio - intensity_ratio_threshold_) / intensity_ratio_threshold_);
+  }
+  
+  return ratio_score;
+}
+
+double Preprocess::compute_range_jump(const PointCloudXYZI &pl, int idx, int neighborhood_size)
+{
+  if (pl.size() < 3) return 0.0;
+
+  idx = max(0, min((int)pl.size() - 1, idx));
+  double curr_range = get_range(pl[idx]);
+  
+  // Get range statistics of neighbors
+  vector<double> neighbor_ranges;
+  int start = max(0, idx - neighborhood_size);
+  int end = min((int)pl.size() - 1, idx + neighborhood_size);
+  
+  for (int i = start; i <= end; i++)
+  {
+    if (i != idx)
+    {
+      neighbor_ranges.push_back(get_range(pl[i]));
+    }
+  }
+  
+  if (neighbor_ranges.size() == 0) return 0.0;
+  
+  sort(neighbor_ranges.begin(), neighbor_ranges.end());
+  
+  // Compute median and IQR
+  double median_range = neighbor_ranges[neighbor_ranges.size() / 2];
+  double range_jump = fabs(curr_range - median_range) / (median_range + 1e-6);
+  
+  // Normalize jump to [0, 1]
+  double jump_score = 0.0;
+  if (range_jump > range_jump_threshold_)
+  {
+    jump_score = min(1.0, (range_jump - range_jump_threshold_) / range_jump_threshold_);
+  }
+  
+  return jump_score;
+}
+
+double Preprocess::compute_edge_structure_penalty(const PointCloudXYZI &pl, int idx, int neighborhood_size)
+{
+  if (pl.size() < 3) return 0.0;
+
+  idx = max(0, min((int)pl.size() - 1, idx));
+  
+  Eigen::Vector3d pt_curr(pl[idx].x, pl[idx].y, pl[idx].z);
+  
+  // If point is at edge of scan (first or last), less suspicious
+  int start = max(0, idx - neighborhood_size);
+  int end = min((int)pl.size() - 1, idx + neighborhood_size);
+  
+  if (idx == 0 || idx == (int)pl.size() - 1)
+  {
+    return 0.0; // Boundaries are less suspicious for specularity
+  }
+  
+  // Compute local spread: if neighbors are spread out, less likely to be specular
+  if (start == idx || end == idx)
+  {
+    return 0.0;
+  }
+  
+  Eigen::Vector3d prev_pt(pl[start].x, pl[start].y, pl[start].z);
+  Eigen::Vector3d next_pt(pl[end].x, pl[end].y, pl[end].z);
+  
+  // Vector from prev to next
+  Eigen::Vector3d edge_vec = next_pt - prev_pt;
+  // Vector from prev to current
+  Eigen::Vector3d to_curr = pt_curr - prev_pt;
+  
+  // Compute distance from point to edge (perpendicular distance)
+  double edge_length_sq = edge_vec.squaredNorm();
+  if (edge_length_sq < 1e-12) return 0.0;
+  
+  double t = to_curr.dot(edge_vec) / edge_length_sq;
+  t = max(0.0, min(1.0, t)); // Clamp to [0, 1]
+  
+  Eigen::Vector3d closest_on_edge = prev_pt + t * edge_vec;
+  double perpendicular_dist = (pt_curr - closest_on_edge).norm();
+  double edge_len = sqrt(edge_length_sq);
+  
+  // If perpendicular distance is large relative to edge, it's an outlier (not edge-aligned)
+  double spread_ratio = perpendicular_dist / (edge_len + 1e-6);
+  
+  // High spread = low confidence in edge structure = less penalty
+  double penalty = 0.0;
+  if (spread_ratio < nn_spread_threshold_)
+  {
+    penalty = min(1.0, (nn_spread_threshold_ - spread_ratio) / nn_spread_threshold_);
+  }
+  
+  return penalty;
 }

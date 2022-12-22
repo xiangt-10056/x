@@ -1,6 +1,10 @@
 #include <ros/ros.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <sensor_msgs/PointCloud2.h>
+#include <Eigen/Core>
+#include <cmath>
+#include <vector>
+#include <algorithm>
 
 using namespace std;
 
@@ -88,6 +92,16 @@ class Preprocess
   
   void process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out);
   void set(bool feat_en, int lid_type, double bld, int pfilt_num);
+  void set_specular_parameters(
+    bool enable_specular = true,
+    double intensity_ratio_threshold = 2.0,
+    double intensity_ratio_weight = 0.3,
+    double range_jump_threshold = 0.5,
+    double range_jump_weight = 0.3,
+    double edge_structure_bonus = 0.2,
+    double nn_spread_threshold = 0.05,
+    double nn_spread_weight = 0.2
+  );
 
   // sensor_msgs::PointCloud2::ConstPtr pointcloud;
   PointCloudXYZI pl_full, pl_corn, pl_surf;
@@ -96,7 +110,7 @@ class Preprocess
   float time_unit_scale;
   int lidar_type, point_filter_num, N_SCANS, SCAN_RATE, time_unit;
   double blind;
-  bool feature_enabled, given_offset_time;
+  bool feature_enabled, given_offset_time, specular_enabled;
   ros::Publisher pub_full, pub_surf, pub_corn;
     
 
@@ -109,6 +123,13 @@ class Preprocess
   bool small_plane(const PointCloudXYZI &pl, vector<orgtype> &types, uint i_cur, uint &i_nex, Eigen::Vector3d &curr_direct);
   bool edge_jump_judge(const PointCloudXYZI &pl, vector<orgtype> &types, uint i, Surround nor_dir);
   
+  // Specular detection methods
+  void compute_specular_scores(PointCloudXYZI &pl);
+  double compute_intensity_ratio(const PointCloudXYZI &pl, int idx, int neighborhood_size = 3);
+  double compute_range_jump(const PointCloudXYZI &pl, int idx, int neighborhood_size = 3);
+  double compute_edge_structure_penalty(const PointCloudXYZI &pl, int idx, int neighborhood_size = 3);
+  inline double get_range(const PointType &pt) const { return sqrt(pt.x * pt.x + pt.y * pt.y + pt.z * pt.z); }
+  
   int group_size;
   double disA, disB, inf_bound;
   double limit_maxmid, limit_midmin, limit_maxmin;
@@ -118,4 +139,13 @@ class Preprocess
   double edgea, edgeb;
   double smallp_intersect, smallp_ratio;
   double vx, vy, vz;
+  
+  // Specular detection parameters
+  double intensity_ratio_threshold_;
+  double intensity_ratio_weight_;
+  double range_jump_threshold_;
+  double range_jump_weight_;
+  double edge_structure_bonus_;
+  double nn_spread_threshold_;
+  double nn_spread_weight_;
 };

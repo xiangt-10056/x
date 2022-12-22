@@ -36,8 +36,8 @@ else()
 endif()
 
 find_package(OpenMP QUIET)
-find_package(glog)
-find_package(gflag)
+find_package(glog QUIET)
+find_package(gflag QUIET)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS}   ${OpenMP_C_FLAGS}")
 
@@ -86,5 +86,8 @@ catkin_package(
 )
 
 add_executable(fastlio_mapping src/laserMapping.cpp include/ikd-Tree/ikd_Tree.cpp src/preprocess.cpp)
-target_link_libraries(fastlio_mapping ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${PYTHON_LIBRARIES} glog::glog)
+target_link_libraries(fastlio_mapping ${catkin_LIBRARIES} ${PCL_LIBRARIES} ${PYTHON_LIBRARIES})
+if(glog_FOUND)
+  target_link_libraries(fastlio_mapping glog::glog)
+endif()
 target_include_directories(fastlio_mapping PRIVATE ${PYTHON_INCLUDE_DIRS})

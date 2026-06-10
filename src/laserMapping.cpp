@@ -104,13 +104,21 @@ vector<double> fused_scores;
 
 // Specular-aware parameters
 bool   specular_enable = true, specular_quarantine_enable = true;
+bool   specular_pose_opt_enable = true;
+bool   specular_measurement_weight_enable = true;
 double specular_residual_scale = 1.0;
 double specular_nn_spread_scale = 1.0;
 double specular_scan_score_weight = 0.3;
 double specular_residual_weight = 0.4;
 double specular_nn_spread_weight = 0.3;
+double specular_symmetry_weight = 0.35;
 double specular_min_measurement_weight = 0.2;
 double specular_quarantine_threshold = 0.45;
+double specular_symmetry_search_radius = 0.25;
+double specular_symmetry_ray_prior = 0.15;
+double specular_pose_opt_min_score = 0.45;
+double specular_pose_opt_weight = 0.70;
+int    specular_symmetry_min_support = 2;
 
 // Specular clustering and plane parameters
 double specular_cluster_tolerance = 0.5;
@@ -148,11 +156,13 @@ PointCloudXYZI::Ptr specular_frame;  // Current frame specular points
 deque<PointCloudXYZI::Ptr> specular_history;  // History queue
 PointCloudXYZI::Ptr specular_history_cloud(new PointCloudXYZI());  // Fused history cloud
 vector<SpecularPlane> specular_planes;  // Detected specular planes
+vector<SpecularPlane> tracked_specular_planes;  // Temporally tracked candidates
 vector<SpecularPlane> confirmed_specular_planes;  // Confirmed stable planes
 int specular_confirm_min_stable = 3;
 float specular_surface_eps = 0.05f;
 int specular_rebuild_interval = 20;
 int specular_rebuild_counter = 0;
+int specular_min_map_keep_points = 100;
 float specular_min_plane_width = 0.3f;
 float specular_min_plane_height = 0.3f;
 float specular_match_angle_deg = 10.0f;
@@ -221,10 +231,12 @@ static inline void build_plane_basis(
     v_dir = normal.cross(u_dir).normalized();
 }
 
-bool is_point_occluded_by_mirror(
+static inline bool finite_plane_ray_hit(
     const PointType &pt_world,
     const Eigen::Vector3d &lidar_origin,
-    const vector<SpecularPlane> &planes)
+    const SpecularPlane &plane,
+    Eigen::Vector3f *hit_out = nullptr,
+    float *ray_ratio_out = nullptr)
 {
     Eigen::Vector3f o(lidar_origin.x(), lidar_origin.y(), lidar_origin.z());
     Eigen::Vector3f p(pt_world.x, pt_world.y, pt_world.z);
@@ -232,29 +244,42 @@ bool is_point_occluded_by_mirror(
     float ray_len = ray.norm();
     if (ray_len < 1e-6f) return false;
 
+    Eigen::Vector3f n(plane.coefficients.x(), plane.coefficients.y(), plane.coefficients.z());
+    float d = plane.coefficients.w();
+
+    float denom = n.dot(ray);
+    if (fabs(denom) < 1e-6f) return false;
+
+    float t = -(n.dot(o) + d) / denom;
+    if (t <= 0.0f || t >= 1.0f) return false;
+
+    Eigen::Vector3f hit_pt = o + t * ray;
+
+    Eigen::Vector3f c = plane.centroid.head<3>();
+    Eigen::Vector3f rel = hit_pt - c;
+    float u = rel.dot(plane.u_dir);
+    float v = rel.dot(plane.v_dir);
+
+    if (u < plane.u_min || u > plane.u_max ||
+        v < plane.v_min || v > plane.v_max)
+    {
+        return false;
+    }
+
+    if (hit_out) *hit_out = hit_pt;
+    if (ray_ratio_out) *ray_ratio_out = t;
+    return true;
+}
+
+bool is_point_occluded_by_mirror(
+    const PointType &pt_world,
+    const Eigen::Vector3d &lidar_origin,
+    const vector<SpecularPlane> &planes)
+{
     for (const auto &plane : planes)
     {
-        Eigen::Vector3f n(plane.coefficients.x(), plane.coefficients.y(), plane.coefficients.z());
-        float d = plane.coefficients.w();
-
-        float denom = n.dot(ray);
-        if (fabs(denom) < 1e-6f) continue;
-
-        float t = -(n.dot(o) + d) / denom;
-        if (t <= 0.0f || t >= 1.0f) continue;  // 必须在激光原点和点之间
-
-        Eigen::Vector3f hit_pt = o + t * ray;
-
-        Eigen::Vector3f c = plane.centroid.head<3>();
-        Eigen::Vector3f rel = hit_pt - c;
-        float u = rel.dot(plane.u_dir);
-        float v = rel.dot(plane.v_dir);
-
-        if (u >= plane.u_min && u <= plane.u_max &&
-            v >= plane.v_min && v <= plane.v_max)
-        {
+        if (finite_plane_ray_hit(pt_world, lidar_origin, plane))
             return true;
-        }
     }
     return false;
 }
@@ -285,6 +310,85 @@ bool is_point_on_mirror_surface(
         }
     }
     return false;
+}
+
+struct MirrorProjection {
+    bool valid = false;
+    PointType point;
+    Eigen::Vector3d normal = Eigen::Vector3d::Zero();
+    double score = 0.0;
+};
+
+MirrorProjection project_point_through_mirror(
+    const PointType &pt_world,
+    const Eigen::Vector3d &lidar_origin)
+{
+    MirrorProjection best;
+    if (confirmed_specular_planes.empty()) return best;
+
+    for (const auto &plane : confirmed_specular_planes)
+    {
+        float ray_ratio = 0.0f;
+        if (!finite_plane_ray_hit(pt_world, lidar_origin, plane, nullptr, &ray_ratio))
+            continue;
+
+        Eigen::Vector3f n(plane.coefficients.x(), plane.coefficients.y(), plane.coefficients.z());
+        float n_norm = n.norm();
+        if (n_norm < 1e-6f) continue;
+        n /= n_norm;
+        float d = plane.coefficients.w() / n_norm;
+
+        Eigen::Vector3f p(pt_world.x, pt_world.y, pt_world.z);
+        float signed_dist = n.dot(p) + d;
+        Eigen::Vector3f mirrored = p - 2.0f * signed_dist * n;
+
+        PointType mirrored_pt;
+        mirrored_pt.x = mirrored.x();
+        mirrored_pt.y = mirrored.y();
+        mirrored_pt.z = mirrored.z();
+
+        PointVector support_points;
+        vector<float> support_sqdist(NUM_MATCH_POINTS);
+        ikdtree.Nearest_Search(mirrored_pt, NUM_MATCH_POINTS, support_points, support_sqdist);
+
+        int support_count = 0;
+        double radius_sq = specular_symmetry_search_radius * specular_symmetry_search_radius;
+        size_t support_size = min(support_points.size(), support_sqdist.size());
+        for (size_t i = 0; i < support_size; i++)
+        {
+            if (support_sqdist[i] <= radius_sq) support_count++;
+        }
+
+        double support_score = 0.0;
+        if (support_count >= specular_symmetry_min_support && support_size > 0)
+        {
+            double nearest_dist = sqrt(max(0.0f, support_sqdist[0]));
+            double distance_score = max(0.0, 1.0 - nearest_dist / max(1e-6, specular_symmetry_search_radius));
+            double count_score = min(1.0, support_count / static_cast<double>(NUM_MATCH_POINTS));
+            support_score = 0.65 * distance_score + 0.35 * count_score;
+        }
+
+        double ray_score = max(0.0, min(1.0, 1.0 - static_cast<double>(ray_ratio)));
+        double symmetry_score = max(specular_symmetry_ray_prior * ray_score, support_score);
+        symmetry_score = max(0.0, min(1.0, symmetry_score));
+
+        if (symmetry_score > best.score)
+        {
+            best.valid = true;
+            best.point = mirrored_pt;
+            best.normal = Eigen::Vector3d(n.x(), n.y(), n.z());
+            best.score = symmetry_score;
+        }
+    }
+
+    return best;
+}
+
+double compute_mirror_symmetry_score(
+    const PointType &pt_world,
+    const Eigen::Vector3d &lidar_origin)
+{
+    return project_point_through_mirror(pt_world, lidar_origin).score;
 }
 
 inline void dump_lio_state_to_log(FILE *fp)  
@@ -551,18 +655,21 @@ void map_incremental()
         /* transform to world frame */
         pointBodyToWorld(&(feats_down_body->points[i]), &(feats_down_world->points[i]));
 
-        // Delete mirror surface points
-        if (is_point_on_mirror_surface(feats_down_world->points[i], confirmed_specular_planes))
-            continue;
+        if (specular_enable && specular_quarantine_enable)
+        {
+            // Delete mirror surface points
+            if (is_point_on_mirror_surface(feats_down_world->points[i], confirmed_specular_planes))
+                continue;
 
-        // Delete mirror occluded points
-        Eigen::Vector3d lidar_origin(pos_lid(0), pos_lid(1), pos_lid(2));
-        if (is_point_occluded_by_mirror(feats_down_world->points[i], lidar_origin, confirmed_specular_planes))
-            continue;
+            // Delete mirror occluded points
+            Eigen::Vector3d lidar_origin(pos_lid(0), pos_lid(1), pos_lid(2));
+            if (is_point_occluded_by_mirror(feats_down_world->points[i], lidar_origin, confirmed_specular_planes))
+                continue;
 
-        // Specular quarantine threshold check
-        if (fused_scores[i] > specular_quarantine_threshold)
-            continue;
+            // Specular quarantine threshold check
+            if (fused_scores[i] > specular_quarantine_threshold)
+                continue;
+        }
 
         // Add to cleaned cloud
         laserCloudCleaned->push_back(feats_down_world->points[i]);
@@ -681,6 +788,7 @@ vector<PointCloudXYZI::Ptr> extract_specular_clusters()
 void update_confirmed_specular_planes(const vector<SpecularPlane> &detected_planes)
 {
     vector<SpecularPlane> updated;
+    vector<bool> tracked_matched(tracked_specular_planes.size(), false);
 
     for (const auto &curr : detected_planes)
     {
@@ -688,8 +796,11 @@ void update_confirmed_specular_planes(const vector<SpecularPlane> &detected_plan
         Eigen::Vector3f n1(curr.coefficients.x(), curr.coefficients.y(), curr.coefficients.z());
         n1.normalize();
 
-        for (auto old : confirmed_specular_planes)
+        for (size_t old_idx = 0; old_idx < tracked_specular_planes.size(); old_idx++)
         {
+            if (tracked_matched[old_idx]) continue;
+
+            const auto &old = tracked_specular_planes[old_idx];
             Eigen::Vector3f n2(old.coefficients.x(), old.coefficients.y(), old.coefficients.z());
             n2.normalize();
 
@@ -704,6 +815,7 @@ void update_confirmed_specular_planes(const vector<SpecularPlane> &detected_plan
                 SpecularPlane merged = curr;
                 merged.stable_count = old.stable_count + 1;
                 updated.push_back(merged);
+                tracked_matched[old_idx] = true;
                 matched = true;
                 break;
             }
@@ -717,8 +829,19 @@ void update_confirmed_specular_planes(const vector<SpecularPlane> &detected_plan
         }
     }
 
+    for (size_t i = 0; i < tracked_specular_planes.size(); i++)
+    {
+        if (!tracked_matched[i] && tracked_specular_planes[i].stable_count > 1)
+        {
+            SpecularPlane decayed = tracked_specular_planes[i];
+            decayed.stable_count -= 1;
+            updated.push_back(decayed);
+        }
+    }
+
+    tracked_specular_planes.swap(updated);
     confirmed_specular_planes.clear();
-    for (const auto &p : updated)
+    for (const auto &p : tracked_specular_planes)
     {
         if (p.stable_count >= specular_confirm_min_stable)
             confirmed_specular_planes.push_back(p);
@@ -744,6 +867,12 @@ void purge_mirror_occluded_points_from_map()
             continue;
 
         kept_points.push_back(pt);
+    }
+
+    if (kept_points.size() < static_cast<size_t>(specular_min_map_keep_points))
+    {
+        ROS_WARN_THROTTLE(1.0, "Skip mirror map purge: only %zu points would remain.", kept_points.size());
+        return;
     }
 
     ikdtree.Build(kept_points);
@@ -1142,10 +1271,26 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
     // Vectors to store dynamic scores
     vector<double> residual_scores(feats_down_size, 0.0);
     vector<double> nn_spread_scores(feats_down_size, 0.0); 
+    vector<double> symmetry_scores(feats_down_size, 0.0);
+    vector<double> reflection_scores(feats_down_size, 0.0);
+    vector<bool> reflection_used(feats_down_size, false);
+    vector<Eigen::Vector3d> reflection_normals(feats_down_size, Eigen::Vector3d::Zero());
     vector<bool> is_high_specular(feats_down_size, false); 
 
     fused_scores.resize(feats_down_size);
     fused_scores.assign(feats_down_size, 0.0); 
+
+    int valid_map_points = ikdtree.validnum();
+    if (ikdtree.Root_Node == nullptr ||
+        (valid_map_points >= 0 && valid_map_points < NUM_MATCH_POINTS))
+    {
+        ekfom_data.valid = false;
+        ROS_WARN_THROTTLE(1.0, "No valid map points for lidar update.");
+        return;
+    }
+
+    V3D lidar_pos_curr = s.rot * s.offset_T_L_I + s.pos;
+    Eigen::Vector3d current_lidar_origin(lidar_pos_curr(0), lidar_pos_curr(1), lidar_pos_curr(2));
 
     /** closest surface search and residual computation **/
     #ifdef MP_EN
@@ -1165,6 +1310,19 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         point_world.z = p_global(2);
         point_world.intensity = point_body.intensity;
 
+        PointType match_point_world = point_world;
+        if (specular_pose_opt_enable && specular_enable && !confirmed_specular_planes.empty())
+        {
+            MirrorProjection projection = project_point_through_mirror(point_world, current_lidar_origin);
+            if (projection.valid && projection.score >= specular_pose_opt_min_score)
+            {
+                match_point_world = projection.point;
+                reflection_used[i] = true;
+                reflection_normals[i] = projection.normal;
+                reflection_scores[i] = projection.score;
+            }
+        }
+
         vector<float> pointSearchSqDis(NUM_MATCH_POINTS);
 
         auto &points_near = Nearest_Points[i];
@@ -1172,7 +1330,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         if (ekfom_data.converge)
         {
             /** Find the closest surfaces in the map **/
-            ikdtree.Nearest_Search(point_world, NUM_MATCH_POINTS, points_near, pointSearchSqDis);
+            ikdtree.Nearest_Search(match_point_world, NUM_MATCH_POINTS, points_near, pointSearchSqDis);
             point_selected_surf[i] = points_near.size() < NUM_MATCH_POINTS ? false : pointSearchSqDis[NUM_MATCH_POINTS - 1] > 5 ? false : true;
         }
 
@@ -1182,7 +1340,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         point_selected_surf[i] = false;
         if (esti_plane(pabcd, points_near, 0.1f))
         {
-            float pd2 = pabcd(0) * point_world.x + pabcd(1) * point_world.y + pabcd(2) * point_world.z + pabcd(3);
+            float pd2 = pabcd(0) * match_point_world.x + pabcd(1) * match_point_world.y + pabcd(2) * match_point_world.z + pabcd(3);
             float s = 1 - 0.9 * fabs(pd2) / sqrt(p_body.norm());
 
             if (s > 0.9)
@@ -1255,6 +1413,21 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         }
     }
     
+    if (specular_enable && !confirmed_specular_planes.empty())
+    {
+        for (int orig_idx : effective_indices)
+        {
+            if (reflection_scores[orig_idx] > 0.0)
+            {
+                symmetry_scores[orig_idx] = reflection_scores[orig_idx];
+            }
+            else
+            {
+                symmetry_scores[orig_idx] = compute_mirror_symmetry_score(feats_down_world->points[orig_idx], current_lidar_origin);
+            }
+        }
+    }
+
     double solve_start_  = omp_get_wtime();
     
     /*** Computation of Measuremnt Jacobian matrix H and measurents vector ***/
@@ -1273,7 +1446,20 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
 
         /*** get the normal vector of closest surface/corner ***/
         const PointType &norm_p = corr_normvect->points[i];
+        int orig_idx = effective_indices[i];
         V3D norm_vec(norm_p.x, norm_p.y, norm_p.z);
+        if (reflection_used[orig_idx])
+        {
+            Eigen::Vector3d mirror_n = reflection_normals[orig_idx];
+            if (mirror_n.norm() > 1e-6)
+            {
+                mirror_n.normalize();
+                Eigen::Matrix3d reflect_jacobian = Eigen::Matrix3d::Identity() - 2.0 * mirror_n * mirror_n.transpose();
+                Eigen::Vector3d map_norm(norm_p.x, norm_p.y, norm_p.z);
+                Eigen::Vector3d corrected_norm = reflect_jacobian * map_norm;
+                norm_vec = V3D(corrected_norm.x(), corrected_norm.y(), corrected_norm.z());
+            }
+        }
 
         /*** calculate the Measuremnt Jacobian matrix H ***/
         V3D C(s.rot.conjugate() *norm_vec);
@@ -1281,11 +1467,11 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         if (extrinsic_est_en)
         {
             V3D B(point_be_crossmat * s.offset_R_L_I.conjugate() * C); //s.rot.conjugate()*norm_vec);
-            ekfom_data.h_x.block<1, 12>(i,0) << norm_p.x, norm_p.y, norm_p.z, VEC_FROM_ARRAY(A), VEC_FROM_ARRAY(B), VEC_FROM_ARRAY(C);
+            ekfom_data.h_x.block<1, 12>(i,0) << norm_vec.x(), norm_vec.y(), norm_vec.z(), VEC_FROM_ARRAY(A), VEC_FROM_ARRAY(B), VEC_FROM_ARRAY(C);
         }
         else
         {
-            ekfom_data.h_x.block<1, 12>(i,0) << norm_p.x, norm_p.y, norm_p.z, VEC_FROM_ARRAY(A), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0;
+            ekfom_data.h_x.block<1, 12>(i,0) << norm_vec.x(), norm_vec.y(), norm_vec.z(), VEC_FROM_ARRAY(A), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0;
         }
 
         /*** Measuremnt: distance to the closest surface/corner ***/
@@ -1294,30 +1480,40 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         // Specular-aware residual weighting
         if (specular_enable)
         {
-            int orig_idx = effective_indices[i];
-            
             double scan_score = feats_down_body->points[orig_idx].normal_x;
             double residual_score = residual_scores[orig_idx];
             double nn_spread_score = nn_spread_scores[orig_idx];
+            double symmetry_score = symmetry_scores[orig_idx];
             
             // Fuse scores using configured weights
-            double total_weight = specular_scan_score_weight + specular_residual_weight + specular_nn_spread_weight;
+            double total_weight = specular_scan_score_weight + specular_residual_weight +
+                                  specular_nn_spread_weight + specular_symmetry_weight;
             if (total_weight > 0)
             {
                 double fused_score = (specular_scan_score_weight * scan_score +
                                     specular_residual_weight * residual_score +
-                                    specular_nn_spread_weight * nn_spread_score) / total_weight;
+                                    specular_nn_spread_weight * nn_spread_score +
+                                    specular_symmetry_weight * symmetry_score) / total_weight;
                 fused_score = min(1.0, max(0.0, fused_score));
 
                 fused_scores[orig_idx] = fused_score;
                 
-                // Compute measurement weight: lower weight for suspicious points
-                double meas_weight = max(specular_min_measurement_weight, 1.0 - fused_score);
-                double sqrt_weight = sqrt(meas_weight);
-                
-                // Apply weight to Jacobian and residual
-                ekfom_data.h_x.row(i) *= sqrt_weight;
-                ekfom_data.h(i) *= sqrt_weight;
+                if (specular_measurement_weight_enable)
+                {
+                    // Compute measurement weight: lower weight for suspicious points
+                    double meas_weight = max(specular_min_measurement_weight, 1.0 - fused_score);
+                    if (reflection_used[orig_idx])
+                    {
+                        double recovered_weight = specular_pose_opt_weight * reflection_scores[orig_idx];
+                        meas_weight = max(meas_weight, recovered_weight);
+                        meas_weight = min(1.0, meas_weight);
+                    }
+                    double sqrt_weight = sqrt(meas_weight);
+                    
+                    // Apply weight to Jacobian and residual
+                    ekfom_data.h_x.row(i) *= sqrt_weight;
+                    ekfom_data.h(i) *= sqrt_weight;
+                }
 
                 // Generate specular frame point if fused_score > threshold
                 if (fused_score > 0.35)
@@ -1388,13 +1584,21 @@ int main(int argc, char** argv)
     // Specular-aware parameters
     nh.param<bool>("specular/enable", specular_enable, true);
     nh.param<bool>("specular/quarantine_enable", specular_quarantine_enable, true);
+    nh.param<bool>("specular/pose_opt_enable", specular_pose_opt_enable, true);
+    nh.param<bool>("specular/measurement_weight_enable", specular_measurement_weight_enable, true);
     nh.param<double>("specular/residual_scale", specular_residual_scale, 1.0);
     nh.param<double>("specular/nn_spread_scale", specular_nn_spread_scale, 1.0);
     nh.param<double>("specular/scan_score_weight", specular_scan_score_weight, 0.3);
     nh.param<double>("specular/residual_weight", specular_residual_weight, 0.4);
     nh.param<double>("specular/nn_spread_weight", specular_nn_spread_weight, 0.3);
+    nh.param<double>("specular/symmetry_weight", specular_symmetry_weight, 0.35);
     nh.param<double>("specular/min_measurement_weight", specular_min_measurement_weight, 0.2);
     nh.param<double>("specular/quarantine_threshold", specular_quarantine_threshold, 0.7);
+    nh.param<double>("specular/symmetry_search_radius", specular_symmetry_search_radius, 0.25);
+    nh.param<int>("specular/symmetry_min_support", specular_symmetry_min_support, 2);
+    nh.param<double>("specular/symmetry_ray_prior", specular_symmetry_ray_prior, 0.15);
+    nh.param<double>("specular/pose_opt_min_score", specular_pose_opt_min_score, 0.45);
+    nh.param<double>("specular/pose_opt_weight", specular_pose_opt_weight, 0.70);
     
     // Specular clustering parameters
     nh.param<double>("specular/cluster_tolerance", specular_cluster_tolerance, 0.5);
@@ -1410,6 +1614,7 @@ int main(int argc, char** argv)
     nh.param<int>("specular/confirm_min_stable", specular_confirm_min_stable, 3);
     nh.param<float>("specular/surface_eps", specular_surface_eps, 0.05f);
     nh.param<int>("specular/rebuild_interval", specular_rebuild_interval, 20);
+    nh.param<int>("specular/min_map_keep_points", specular_min_map_keep_points, 100);
     nh.param<float>("specular/min_plane_width", specular_min_plane_width, 0.3f);
     nh.param<float>("specular/min_plane_height", specular_min_plane_height, 0.3f);
     nh.param<float>("specular/match_angle_deg", specular_match_angle_deg, 10.0f);

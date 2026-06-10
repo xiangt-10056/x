@@ -34,3 +34,147 @@ pcd_save:
     pcd_save_en: true
     interval: -1                 # how many LiDAR frames saved in each pcd file; 
                                  # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
+
+specular:
+    enable: true
+    auto_mode_enable: true
+    micro_enable: true
+    micro_disable_map_suppression: true
+
+    micro_scan_thr: 0.80
+    micro_intensity_thr: 0.60
+    micro_range_thr: 0.60
+    micro_residual_start_k: 4.0
+    micro_residual_full_k: 9.0
+
+    micro_sparse_max_ratio: 0.0015
+    micro_sparse_min_points: 1
+    micro_sparse_max_points: 5
+
+    micro_drop_max: 0.02
+    micro_min_weight: 0.98
+    micro_leverage_soft_k: 0.7
+    micro_structure_soft_k: 0.7
+
+    mirror_mode_reflection_ratio_thr: 0.005
+    mirror_mode_min_confirmed_planes: 1
+    mirror_mode_plane_fallback_enable: false
+    mirror_mode_plane_sticky_frames: 0
+    mirror_ramp_enable: true
+    mirror_map_ramp_frames: 100
+    mirror_weight_ramp_frames: 300
+    mirror_projection_ramp_frames: 800
+    mirror_cleanup_thr: 0.90
+    prearm_ratio_thr: 0.002
+    early_risk_enable: true
+    early_scan_thr: 0.70
+    early_intensity_thr: 0.45
+    early_range_thr: 0.45
+    early_score_thr: 0.62
+    early_ratio_thr: 0.001
+    early_min_points: 2
+    early_cluster_voxel: 0.75
+    early_cluster_min_points: 2
+    early_cluster_ratio_thr: 0.0005
+    early_ema_beta: 0.85
+    early_rise_thr: 0.0003
+    early_prearm_frames: 1
+    confirm_cluster_frames: 3
+    confirm_cluster_min_points: 4
+    confirm_cluster_ratio_thr: 0.001
+    prearm_weight_gain: 0.20
+    recover_frames: 300
+    quarantine_scan_thr: 0.75
+    quarantine_intensity_thr: 0.50
+    quarantine_range_thr: 0.50
+    quarantine_delay_frames: 30
+    quarantine_release_ramp: 0.80
+    quarantine_max_points: 100000
+
+adaptive_noise:
+    enable: false
+    auto_gain: true
+    discovery_mode: false
+    use_specular: false
+    use_history: false
+    use_incidence: false
+    use_range: false
+    use_plane: true
+    use_residual: true
+    apply_to_mirror: false
+    ownership_mode: risk_score
+    mirror_block_score: 0.30
+    mirror_weight_eps: 0.001
+    soft_mirror_ownership: true
+    owner_scan_thr: 0.35
+    owner_scan_strong_thr: 0.80
+    owner_aux_thr: 0.60
+    owner_fused_thr: 0.85
+    owner_fused_scan_thr: 0.50
+    owner_block_thr: 0.90
+    owner_soft_power: 1.0
+
+    disable_in_mirror_scene: true
+    mirror_scene_ratio_thr: 0.15
+    owner_scene_mean_thr: 0.25
+    reflection_used_ratio_thr: 0.005
+    mirror_scene_ema_beta: 0.95
+    plane_gate_only: true
+    temporal_gate_enable: true
+    temporal_window: 10
+    temporal_min_hits: 3
+    temporal_ramp_hits: 6
+    use_leverage_guard: true
+    log_leverage: true
+    leverage_start_k: 1.5
+    leverage_full_k: 4.0
+    leverage_block_score: 0.25
+    use_structure_guard: true
+    linearity_guard_thr: 0.45
+    planarity_keep_thr: 0.25
+    scattering_bad_thr: 0.35
+    selected_residual_gain: 3.0
+
+    base_var: 0.001
+    min_var: 0.0001
+    max_var: 0.05
+    min_weight: 0.80
+    strength_max: 0.02
+    max_extra_loss: 0.0001
+    min_mean_weight: 0.0
+    low_weight_thr: 0.50
+    max_low_ratio: 0.03
+    residual_start_k: 2.5
+    residual_full_k: 6.0
+    plane_start_k: 2.5
+    plane_full_k: 6.0
+    plane_gate: 0.30
+    risk_gate: 0.25
+    sparse_percentile: 0.85
+    sparse_keep_ratio: 0.05
+    sparse_max_ratio: 0.003
+    sparse_min_points: 1
+    sparse_max_points: 20
+    sparse_min_metric: 0.05
+    min_active_ratio: 0.0005
+    max_active_ratio: 0.02
+    drop_max: 0.01
+    frame_gate_min_risk: 0.10
+
+    residual_ref: 0.05
+    plane_sigma_ref: 0.03
+    range_ref: 15.0
+    incidence_min_cos: 0.20
+
+    k_residual: 0.25
+    k_plane: 0.35
+    k_range: 0.10
+    k_incidence: 0.10
+    k_specular: 0.10
+    k_history: 0.10
+
+    history_beta: 0.95
+    voxel_size: 0.50
+    history_init_var: 0.001
+    map_quarantine_var: 0.02
+    history_min_count: 5

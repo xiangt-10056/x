@@ -27,7 +27,7 @@
           name="laserMapping"
           output="screen">
 
-        <!-- ---------- 通用参数 ---------- -->
+        <!-- 通用参数 -->
         <param name="publish/path_en" value="true"/>
         <param name="publish/scan_publish_en" value="true"/>
         <param name="publish/dense_publish_en" value="true"/>
@@ -41,7 +41,7 @@
         <param name="common/time_sync_en" value="false"/>
         <param name="common/time_offset_lidar_to_imu" value="0.0"/>
 
-        <!-- ---------- 滤波/地图 ---------- -->
+        <!-- 滤波/地图 -->
         <param name="filter_size_corner" value="0.5"/>
         <param name="filter_size_surf" value="0.5"/>
         <param name="filter_size_map" value="0.5"/>
@@ -50,20 +50,20 @@
         <param name="mapping/det_range" value="300.0"/>
         <param name="mapping/fov_degree" value="180"/>
 
-        <!-- ---------- IMU 噪声 ---------- -->
+        <!-- IMU 噪声 -->
         <param name="mapping/gyr_cov" value="0.1"/>
         <param name="mapping/acc_cov" value="0.1"/>
         <param name="mapping/b_gyr_cov" value="0.0001"/>
         <param name="mapping/b_acc_cov" value="0.0001"/>
 
-        <!-- ---------- 外参 ---------- -->
+        <!-- 外参 -->
         <param name="mapping/extrinsic_est_en" value="true"/>
         <rosparam param="mapping/extrinsic_T">[0.0, 0.0, 0.0]</rosparam>
         <rosparam param="mapping/extrinsic_R">[1.0, 0.0, 0.0,
                                                0.0, 1.0, 0.0,
                                                0.0, 0.0, 1.0]</rosparam>
 
-        <!-- ---------- preprocess ---------- -->
+        <!-- preprocess -->
         <!-- lidar_type: AVIA=1, VELO16=2, OUST64=3 -->
         <param name="preprocess/blind" value="0.01"/>
         <param name="preprocess/lidar_type" value="2"/>
@@ -73,7 +73,7 @@
         <param name="point_filter_num" value="2"/>
         <param name="feature_extract_enable" value="false"/>
 
-        <!-- ---------- 日志/pcd ---------- -->
+        <!-- 日志/pcd -->
         <param name="runtime_pos_log_enable" value="false"/>
         <param name="pcd_save/pcd_save_en" value="false"/>
         <param name="pcd_save/interval" value="-1"/>
@@ -81,6 +81,7 @@
         <!-- ================= 镜面相关开关 ================= -->
         <param name="specular/enable" value="true"/>
         <param name="specular/quarantine_enable" value="true"/>
+        <param name="specular/pose_opt_enable" value="true"/>
 
         <!-- 打分融合 -->
         <param name="specular/residual_scale" value="1.0"/>
@@ -88,7 +89,149 @@
         <param name="specular/scan_score_weight" value="0.3"/>
         <param name="specular/residual_weight" value="0.4"/>
         <param name="specular/nn_spread_weight" value="0.3"/>
+        <param name="specular/symmetry_weight" value="0.35"/>
         <param name="specular/min_measurement_weight" value="0.2"/>
+        <param name="specular/symmetry_search_radius" value="0.25"/>
+        <param name="specular/symmetry_min_support" value="2"/>
+        <param name="specular/symmetry_ray_prior" value="0.15"/>
+        <param name="specular/pose_opt_min_score" value="0.45"/>
+        <param name="specular/pose_opt_weight" value="0.70"/>
+        <param name="specular/auto_mode_enable" value="true"/>
+        <param name="specular/micro_enable" value="true"/>
+        <param name="specular/micro_disable_map_suppression" value="true"/>
+        <param name="specular/micro_scan_thr" value="0.80"/>
+        <param name="specular/micro_intensity_thr" value="0.60"/>
+        <param name="specular/micro_range_thr" value="0.60"/>
+        <param name="specular/micro_residual_start_k" value="4.0"/>
+        <param name="specular/micro_residual_full_k" value="9.0"/>
+        <param name="specular/micro_sparse_max_ratio" value="0.0015"/>
+        <param name="specular/micro_sparse_min_points" value="1"/>
+        <param name="specular/micro_sparse_max_points" value="5"/>
+        <param name="specular/micro_drop_max" value="0.02"/>
+        <param name="specular/micro_min_weight" value="0.98"/>
+        <param name="specular/micro_leverage_soft_k" value="0.7"/>
+        <param name="specular/micro_structure_soft_k" value="0.7"/>
+        <param name="specular/mirror_mode_reflection_ratio_thr" value="0.005"/>
+        <param name="specular/mirror_mode_min_confirmed_planes" value="1"/>
+        <param name="specular/mirror_mode_plane_fallback_enable" value="false"/>
+        <param name="specular/mirror_mode_plane_sticky_frames" value="0"/>
+        <param name="specular/mirror_ramp_enable" value="true"/>
+        <param name="specular/mirror_map_ramp_frames" value="100"/>
+        <param name="specular/mirror_weight_ramp_frames" value="300"/>
+        <param name="specular/mirror_projection_ramp_frames" value="800"/>
+        <param name="specular/mirror_cleanup_thr" value="0.90"/>
+        <param name="specular/prearm_ratio_thr" value="0.002"/>
+        <param name="specular/early_risk_enable" value="true"/>
+        <param name="specular/early_scan_thr" value="0.70"/>
+        <param name="specular/early_intensity_thr" value="0.45"/>
+        <param name="specular/early_range_thr" value="0.45"/>
+        <param name="specular/early_score_thr" value="0.62"/>
+        <param name="specular/early_ratio_thr" value="0.001"/>
+        <param name="specular/early_min_points" value="2"/>
+        <param name="specular/early_cluster_voxel" value="0.75"/>
+        <param name="specular/early_cluster_min_points" value="2"/>
+        <param name="specular/early_cluster_ratio_thr" value="0.0005"/>
+        <param name="specular/early_ema_beta" value="0.85"/>
+        <param name="specular/early_rise_thr" value="0.0003"/>
+        <param name="specular/early_prearm_frames" value="1"/>
+        <param name="specular/confirm_cluster_frames" value="3"/>
+        <param name="specular/confirm_cluster_min_points" value="4"/>
+        <param name="specular/confirm_cluster_ratio_thr" value="0.001"/>
+        <param name="specular/prearm_weight_gain" value="0.20"/>
+        <param name="specular/recover_frames" value="300"/>
+        <param name="specular/quarantine_scan_thr" value="0.75"/>
+        <param name="specular/quarantine_intensity_thr" value="0.50"/>
+        <param name="specular/quarantine_range_thr" value="0.50"/>
+        <param name="specular/quarantine_delay_frames" value="30"/>
+        <param name="specular/quarantine_release_ramp" value="0.80"/>
+        <param name="specular/quarantine_max_points" value="100000"/>
+
+        <!-- ================= 自适应测量噪声 AMNM ================= -->
+        <param name="adaptive_noise/enable" value="false"/>
+        <param name="adaptive_noise/auto_gain" value="true"/>
+        <param name="adaptive_noise/discovery_mode" value="false"/>
+        <param name="adaptive_noise/use_specular" value="false"/>
+        <param name="adaptive_noise/use_history" value="false"/>
+        <param name="adaptive_noise/use_incidence" value="false"/>
+        <param name="adaptive_noise/use_range" value="false"/>
+        <param name="adaptive_noise/use_plane" value="true"/>
+        <param name="adaptive_noise/use_residual" value="true"/>
+        <param name="adaptive_noise/apply_to_mirror" value="false"/>
+        <param name="adaptive_noise/ownership_mode" value="risk_score"/>
+        <param name="adaptive_noise/mirror_block_score" value="0.30"/>
+        <param name="adaptive_noise/mirror_weight_eps" value="0.001"/>
+        <param name="adaptive_noise/soft_mirror_ownership" value="true"/>
+        <param name="adaptive_noise/owner_scan_thr" value="0.35"/>
+        <param name="adaptive_noise/owner_scan_strong_thr" value="0.80"/>
+        <param name="adaptive_noise/owner_aux_thr" value="0.60"/>
+        <param name="adaptive_noise/owner_fused_thr" value="0.85"/>
+        <param name="adaptive_noise/owner_fused_scan_thr" value="0.50"/>
+        <param name="adaptive_noise/owner_block_thr" value="0.90"/>
+        <param name="adaptive_noise/owner_soft_power" value="1.0"/>
+        <param name="adaptive_noise/disable_in_mirror_scene" value="true"/>
+        <param name="adaptive_noise/mirror_scene_ratio_thr" value="0.15"/>
+        <param name="adaptive_noise/owner_scene_mean_thr" value="0.25"/>
+        <param name="adaptive_noise/reflection_used_ratio_thr" value="0.005"/>
+        <param name="adaptive_noise/mirror_scene_ema_beta" value="0.95"/>
+        <param name="adaptive_noise/plane_gate_only" value="true"/>
+        <param name="adaptive_noise/temporal_gate_enable" value="true"/>
+        <param name="adaptive_noise/temporal_window" value="10"/>
+        <param name="adaptive_noise/temporal_min_hits" value="3"/>
+        <param name="adaptive_noise/temporal_ramp_hits" value="6"/>
+        <param name="adaptive_noise/use_leverage_guard" value="true"/>
+        <param name="adaptive_noise/log_leverage" value="true"/>
+        <param name="adaptive_noise/leverage_start_k" value="1.5"/>
+        <param name="adaptive_noise/leverage_full_k" value="4.0"/>
+        <param name="adaptive_noise/leverage_block_score" value="0.25"/>
+        <param name="adaptive_noise/use_structure_guard" value="true"/>
+        <param name="adaptive_noise/linearity_guard_thr" value="0.45"/>
+        <param name="adaptive_noise/planarity_keep_thr" value="0.25"/>
+        <param name="adaptive_noise/scattering_bad_thr" value="0.35"/>
+        <param name="adaptive_noise/selected_residual_gain" value="3.0"/>
+
+        <param name="adaptive_noise/base_var" value="0.001"/>
+        <param name="adaptive_noise/min_var" value="0.0001"/>
+        <param name="adaptive_noise/max_var" value="0.05"/>
+        <param name="adaptive_noise/min_weight" value="0.80"/>
+        <param name="adaptive_noise/strength_max" value="0.02"/>
+        <param name="adaptive_noise/max_extra_loss" value="0.0001"/>
+        <param name="adaptive_noise/min_mean_weight" value="0.0"/>
+        <param name="adaptive_noise/low_weight_thr" value="0.50"/>
+        <param name="adaptive_noise/max_low_ratio" value="0.03"/>
+        <param name="adaptive_noise/residual_start_k" value="2.5"/>
+        <param name="adaptive_noise/residual_full_k" value="6.0"/>
+        <param name="adaptive_noise/plane_start_k" value="2.5"/>
+        <param name="adaptive_noise/plane_full_k" value="6.0"/>
+        <param name="adaptive_noise/plane_gate" value="0.30"/>
+        <param name="adaptive_noise/risk_gate" value="0.25"/>
+        <param name="adaptive_noise/sparse_percentile" value="0.85"/>
+        <param name="adaptive_noise/sparse_keep_ratio" value="0.05"/>
+        <param name="adaptive_noise/sparse_max_ratio" value="0.003"/>
+        <param name="adaptive_noise/sparse_min_points" value="1"/>
+        <param name="adaptive_noise/sparse_max_points" value="20"/>
+        <param name="adaptive_noise/sparse_min_metric" value="0.05"/>
+        <param name="adaptive_noise/min_active_ratio" value="0.0005"/>
+        <param name="adaptive_noise/max_active_ratio" value="0.02"/>
+        <param name="adaptive_noise/drop_max" value="0.01"/>
+        <param name="adaptive_noise/frame_gate_min_risk" value="0.10"/>
+
+        <param name="adaptive_noise/residual_ref" value="0.05"/>
+        <param name="adaptive_noise/plane_sigma_ref" value="0.03"/>
+        <param name="adaptive_noise/range_ref" value="15.0"/>
+        <param name="adaptive_noise/incidence_min_cos" value="0.20"/>
+
+        <param name="adaptive_noise/k_residual" value="0.25"/>
+        <param name="adaptive_noise/k_plane" value="0.35"/>
+        <param name="adaptive_noise/k_range" value="0.10"/>
+        <param name="adaptive_noise/k_incidence" value="0.10"/>
+        <param name="adaptive_noise/k_specular" value="0.10"/>
+        <param name="adaptive_noise/k_history" value="0.10"/>
+
+        <param name="adaptive_noise/history_beta" value="0.95"/>
+        <param name="adaptive_noise/voxel_size" value="0.50"/>
+        <param name="adaptive_noise/history_init_var" value="0.001"/>
+        <param name="adaptive_noise/map_quarantine_var" value="0.02"/>
+        <param name="adaptive_noise/history_min_count" value="5"/>
 
         <!-- 隔离阈值 -->
         <param name="specular/quarantine_threshold" value="0.25"/>
